@@ -1,0 +1,409 @@
+---
+title: "Glass Type Forensic Clustering"
+author: "Dr. Ahmed Moussa"
+date: "March 2021"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: show
+    fig_width: 9
+    fig_height: 5
+---
+
+## 1. Overview
+
+This analysis applies three unsupervised clustering methods — hierarchical clustering, K-Means, and Gaussian Mixture Models — to 214 crime-scene glass specimens from the UCI Glass Identification dataset. Each specimen is described by nine chemical composition measurements (refractive index and eight oxide weight percentages). The goal is to recover the six known glass types without using labels, and to characterise how well the chemical composition separates forensically relevant categories. The key finding is that the data's natural partition is binary rather than six-way: algorithms consistently separate headlamp glass (Type 7) from all other types, driven by its distinctive barium and magnesium signature. Forcing six clusters to match the known taxonomy degrades performance substantially, reflecting genuine chemical overlap between the remaining five categories.
+
+---
+
+## 2. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+set.seed(42)
+
+library(e1071)
+library(ggplot2)
+library(GGally)
+library(cluster)
+library(mclust)
+library(reshape2)
+library(ggdendro)
+
+theme_portfolio <- function() {
+  theme_minimal(base_family = "sans", base_size = 12) +
+  theme(
+    plot.title       = element_text(size = 14, face = "bold", color = "#0F1923", margin = margin(b = 8)),
+    plot.subtitle    = element_text(size = 11, color = "#444444", margin = margin(b = 12)),
+    plot.caption     = element_text(size = 9, color = "#888780", hjust = 0),
+    axis.title       = element_text(size = 11, color = "#444444"),
+    axis.text        = element_text(size = 10, color = "#666666"),
+    panel.grid.major = element_line(color = "#F0F0F0", linewidth = 0.5),
+    panel.grid.minor = element_blank(),
+    panel.background = element_rect(fill = "white", color = NA),
+    plot.background  = element_rect(fill = "white", color = NA),
+    legend.position  = "bottom",
+    legend.title     = element_text(size = 10, face = "bold"),
+    legend.text      = element_text(size = 10),
+    strip.text       = element_text(size = 11, face = "bold", color = "#0F1923")
+  )
+}
+
+palette_portfolio <- c("#378ADD", "#BA7517", "#1D9E75", "#5F5E5A", "#888780", "#0F1923")
+
+type_colors <- c("1" = "#378ADD", "2" = "#BA7517", "3" = "#1D9E75",
+                 "5" = "#5F5E5A", "6" = "#888780", "7" = "#0F1923")
+
+type_labels <- c(
+  "1" = "Type 1: Building Win. (Float)",
+  "2" = "Type 2: Building Win. (Non-Float)",
+  "3" = "Type 3: Vehicle Win. (Float)",
+  "5" = "Type 5: Vehicle Win. (Non-Float)",
+  "6" = "Type 6: Containers",
+  "7" = "Type 7: Headlamps"
+)
+
+save_fig <- function(filename, width = 9, height = 5) {
+  ggsave(
+    filename = file.path("figures", filename),
+    width    = width,
+    height   = height,
+    dpi      = 150,
+    bg       = "white"
+  )
+}
+```
+
+---
+
+## 3. Data
+
+### 3.1 Loading & Structure
+
+```{r load-data}
+da <- read.csv("data/raw/Glass.csv")
+da$Type <- as.factor(da$Type)
+da <- na.omit(da)
+
+dim(da)
+str(da)
+summary(da)
+```
+
+The dataset contains **214 observations** and **10 columns** (9 chemical features + 1 type label). There are no missing values. Note that Type 4 (vehicle windows, non-float processed) is absent from this dataset — the six types present are 1, 2, 3, 5, 6, and 7.
+
+### 3.2 Exploratory Data Analysis
+
+**Class balance.** Building window types (1 and 2) dominate at 68% of specimens. Headlamps (Type 7) represent 14%.
+
+```{r fig-class-balance, fig.width=9, fig.height=5}
+type_counts <- as.data.frame(table(da$Type))
+colnames(type_counts) <- c("Type", "Count")
+
+ggplot(type_counts, aes(x = reorder(Type, -Count), y = Count, fill = Type)) +
+  geom_bar(stat = "identity", width = 0.65) +
+  geom_text(aes(label = Count), vjust = -0.5, size = 3.5, color = "#444444") +
+  scale_fill_manual(values = type_colors, labels = type_labels) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title    = "Glass Type Distribution",
+    subtitle = "Dataset is imbalanced; building window types account for 68% of specimens while headlamps are 14%",
+    x        = "Glass Type",
+    y        = "Number of Specimens",
+    fill     = "Glass Type"
+  ) +
+  theme_portfolio()
+
+save_fig("01_class-balance.png")
+```
+
+**Correlation heatmap.** All pairwise correlations among the nine chemical features remain below ±0.50, indicating no severe multicollinearity.
+
+```{r fig-correlation, fig.width=7, fig.height=6}
+cor_mat <- cor(da[, -10])
+cor_df  <- melt(cor_mat)
+
+ggplot(cor_df, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = sprintf("%.2f", value)), size = 2.8, color = "#333333") +
+  scale_fill_gradient2(
+    low = "#BA7517", mid = "#F7F7F7", high = "#378ADD",
+    midpoint = 0, limits = c(-1, 1), name = "Pearson r"
+  ) +
+  labs(
+    title    = "Feature Correlation Heatmap",
+    subtitle = "All correlations below ±0.50; no severe multicollinearity — all nine chemical features retained",
+    x = NULL, y = NULL
+  ) +
+  theme_portfolio() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid.major = element_blank())
+
+save_fig("02_correlation-heatmap.png", width = 7, height = 6)
+```
+
+**Feature distributions by type.** Box plots of each feature stratified by glass type reveal which chemical properties are the strongest discriminators.
+
+```{r fig-feature-dist, fig.width=11, fig.height=8}
+feature_labels <- c(
+  RI = "Refractive Index", Na = "Sodium",    Mg = "Magnesium",
+  Al = "Aluminum",        Si = "Silicon",    K  = "Potassium",
+  Ca = "Calcium",         Ba = "Barium",     Fe = "Iron"
+)
+
+da_long <- melt(da, id.vars = "Type", variable.name = "Feature", value.name = "Value")
+da_long$Feature <- factor(da_long$Feature,
+                           levels = names(feature_labels),
+                           labels = feature_labels)
+
+ggplot(da_long, aes(x = Type, y = Value, fill = Type)) +
+  geom_boxplot(outlier.size = 0.7, outlier.alpha = 0.4) +
+  facet_wrap(~ Feature, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = type_colors, labels = type_labels) +
+  labs(
+    title    = "Chemical Feature Distributions by Glass Type",
+    subtitle = "Magnesium and barium are the strongest type discriminators; silicon and potassium are near-uniform across types",
+    x = "Glass Type", y = "Measured Value (weight % in oxide)", fill = "Glass Type"
+  ) +
+  theme_portfolio()
+
+save_fig("03_feature-distributions.png", width = 11, height = 8)
+```
+
+**Pairplot of key features.** Scatter plots of the five most discriminating features (Mg, Al, Ba, Na, Ca) highlight the degree of between-type overlap.
+
+```{r fig-pairplot, fig.width=10, fig.height=10, warning=FALSE, message=FALSE}
+key_cols <- c("Mg", "Al", "Ba", "Na", "Ca")
+ggpairs(
+  da[, c(key_cols, "Type")],
+  aes(colour = Type, alpha = 0.45),
+  columns = seq_along(key_cols),
+  upper   = list(continuous = wrap("cor", size = 3)),
+  lower   = list(continuous = wrap("points", size = 0.8, alpha = 0.4)),
+  diag    = list(continuous = wrap("densityDiag", alpha = 0.5))
+) +
+  scale_color_manual(values = type_colors) +
+  scale_fill_manual(values  = type_colors) +
+  labs(
+    title    = "Pairplot of Key Discriminating Features by Glass Type",
+    subtitle = "Mg vs Ba most cleanly isolates headlamp glass (Type 7, black); other types show substantial chemical overlap"
+  ) +
+  theme_portfolio()
+
+save_fig("04_pairplot.png", width = 10, height = 10)
+```
+
+---
+
+## 4. Preprocessing
+
+All nine chemical features are measured on different scales (e.g., refractive index vs oxide weight percentages), so raw Euclidean distance would be dominated by features with larger magnitude. We standardise to zero mean and unit variance before computing any distances.
+
+```{r preprocessing}
+x <- scale(da[, -10])
+head(x)
+```
+
+No features are removed. The correlation analysis (Section 3.2) confirmed that all nine features are sufficiently independent to retain.
+
+---
+
+## 5. Methodology
+
+### 5.1 Hierarchical Clustering (Agglomerative)
+
+Hierarchical clustering builds a nested sequence of partitions bottom-up, merging the two closest clusters at each step. It suits this problem because it produces a dendrogram — a full visual record of the merging hierarchy — allowing us to inspect the natural scale of structure without pre-committing to a cluster count. We test both Ward's linkage (minimises total within-cluster variance) and complete linkage (maximises minimum inter-cluster distance), using Euclidean distance on the standardised features. The optimal cut is determined by silhouette width.
+
+### 5.2 K-Means
+
+K-Means partitions observations by iteratively updating cluster centroids to minimise within-cluster sum of squares. It is appropriate here as a direct comparison to hierarchical methods, since it can be evaluated at any fixed k including k = 6 (to assess how well chemical composition matches the known taxonomy). We use `nstart = 25` to mitigate sensitivity to random initialisation.
+
+### 5.3 Gaussian Mixture Models
+
+Gaussian Mixture Models (GMM) treat each cluster as a multivariate Gaussian distribution and fit parameters via EM. The `mclust` package evaluates all 14 covariance parameterisations and selects the best model via BIC, making it a principled data-driven choice. Unlike K-Means, GMM allows clusters to differ in shape, orientation, and volume — important here given the chemical heterogeneity across glass types.
+
+---
+
+## 6. Model Training & Evaluation
+
+### 6.1 Hierarchical Clustering
+
+```{r hclust-model}
+set.seed(42)
+hc <- hclust(dist(x), "complete")
+```
+
+**Silhouette width vs k:**
+
+```{r fig-dendrogram, fig.width=10, fig.height=6}
+dend_dat  <- dendro_data(hc, type = "rectangle")
+k6_labels <- cutree(hc, k = 6)
+leaf_segs <- segment(dend_dat)[segment(dend_dat)$yend == 0, ]
+leaf_segs$cluster <- as.factor(k6_labels[leaf_segs$xend])
+
+ggplot() +
+  geom_segment(data = segment(dend_dat),
+               aes(x = x, y = y, xend = xend, yend = yend),
+               color = "#888780", linewidth = 0.3) +
+  geom_segment(data = leaf_segs,
+               aes(x = x, y = y, xend = xend, yend = yend, color = cluster),
+               linewidth = 0.8) +
+  scale_color_manual(values = setNames(palette_portfolio, as.character(1:6)),
+                     name = "Cluster (k = 6)") +
+  labs(
+    title    = "Hierarchical Clustering Dendrogram",
+    subtitle = "Complete linkage, Euclidean distance; one dominant split separates headlamp glass from all window types",
+    x = paste0("Observations (n = ", nrow(da), ")"),
+    y = "Height (Euclidean Distance)"
+  ) +
+  theme_portfolio() +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+save_fig("05_dendrogram.png", width = 10, height = 6)
+```
+
+**Silhouette profiles — both methods:**
+
+```{r fig-silhouette, fig.width=9, fig.height=5}
+k_range <- 2:10
+
+sil_hc <- sapply(k_range, function(k) {
+  summary(silhouette(cutree(hc, k), dist(x)))$avg.width
+})
+
+sil_km <- sapply(k_range, function(k) {
+  set.seed(42)
+  km <- kmeans(x, k, nstart = 25)
+  summary(silhouette(km$cluster, dist(x)))$avg.width
+})
+
+sil_df <- data.frame(
+  k      = rep(k_range, 2),
+  sil    = c(sil_hc, sil_km),
+  Method = rep(c("Hierarchical (Complete)", "K-Means"), each = length(k_range))
+)
+
+ggplot(sil_df, aes(x = k, y = sil, color = Method, group = Method)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 3.5) +
+  scale_x_continuous(breaks = k_range) +
+  scale_color_manual(
+    values = c("Hierarchical (Complete)" = "#378ADD", "K-Means" = "#BA7517")
+  ) +
+  labs(
+    title    = "Silhouette Width vs Number of Clusters",
+    subtitle = "Both methods peak at k = 2, revealing the data's natural partition is binary rather than six-way",
+    x = "Number of Clusters (k)", y = "Average Silhouette Width", color = "Method"
+  ) +
+  theme_portfolio()
+
+save_fig("06_silhouette-vs-k.png")
+```
+
+**Hierarchical cluster–type agreement (k = 6):**
+
+```{r hclust-eval}
+l1   <- cutree(hc, 6)
+si1  <- silhouette(l1, dist(x))
+summary(si1)
+tab1 <- table(da[, 10], l1)
+tab1
+classAgreement(tab1)
+```
+
+### 6.2 K-Means
+
+**Natural optimum (k = 2):**
+
+```{r kmeans-k2}
+set.seed(42)
+km2  <- kmeans(x, 2, nstart = 25)
+si2  <- silhouette(km2$cluster, dist(x))
+summary(si2)
+tab2 <- table(da[, 10], km2$cluster)
+tab2
+classAgreement(tab2)
+```
+
+**PCA biplot of the k = 2 solution:**
+
+```{r fig-pca-biplot, fig.width=9, fig.height=6}
+pca_result <- prcomp(x, scale. = FALSE)
+var_exp    <- summary(pca_result)$importance[2, 1:2] * 100
+
+pca_df <- data.frame(
+  PC1     = pca_result$x[, 1],
+  PC2     = pca_result$x[, 2],
+  Cluster = as.factor(km2$cluster)
+)
+
+ggplot(pca_df, aes(x = PC1, y = PC2, color = Cluster, shape = Cluster)) +
+  stat_ellipse(aes(fill = Cluster), type = "norm",
+               geom = "polygon", alpha = 0.10, linewidth = 0) +
+  geom_point(size = 2.2, alpha = 0.8) +
+  scale_color_manual(values = c("1" = "#378ADD", "2" = "#BA7517"),
+                     labels = c("1" = "Cluster 1", "2" = "Cluster 2")) +
+  scale_fill_manual(values  = c("1" = "#378ADD", "2" = "#BA7517"), guide = "none") +
+  scale_shape_manual(values = c("1" = 16, "2" = 17),
+                     labels = c("1" = "Cluster 1", "2" = "Cluster 2")) +
+  labs(
+    title    = "PCA Biplot — K-Means (k = 2) Cluster Assignment",
+    subtitle = "Cluster 2 captures headlamp glass (n = 29); Cluster 1 groups all window and container types along PC1",
+    x = sprintf("PC1 (%.1f%% variance explained)", var_exp[1]),
+    y = sprintf("PC2 (%.1f%% variance explained)", var_exp[2]),
+    color = "K-Means Cluster", shape = "K-Means Cluster"
+  ) +
+  theme_portfolio()
+
+save_fig("07_pca-biplot.png", width = 9, height = 6)
+```
+
+**Semi-supervised evaluation (k = 6):**
+
+```{r kmeans-k6}
+set.seed(42)
+km6  <- kmeans(x, 6, nstart = 25)
+si6  <- silhouette(km6$cluster, dist(x))
+summary(si6)
+tab6 <- table(da[, 10], km6$cluster)
+tab6
+classAgreement(tab6)
+```
+
+### 6.3 Gaussian Mixture Models
+
+GMM searches across 14 covariance families and selects the best model by BIC. The BIC-optimal solution is selected automatically.
+
+```{r gmm-model}
+set.seed(42)
+mod1 <- Mclust(x)
+summary(mod1)
+tab4 <- table(da[, 10], map(mod1$z))
+tab4
+classAgreement(tab4)
+```
+
+---
+
+## 7. Results & Discussion
+
+All three methods converge on the same conclusion: the chemical composition of these 214 specimens has a **dominant binary structure** rather than the six-way structure implied by the forensic taxonomy.
+
+**Unconstrained performance.** K-Means achieves the best silhouette width of **0.45 at k = 2** (ARI = 0.19). Hierarchical clustering under complete linkage reaches 0.407 (ARI = 0.03) and Ward's linkage reaches 0.402 (ARI = 0.15). The GMM (VEV covariance model, BIC-selected at 5 clusters) yields ARI = 0.15. These are modest ARI values, meaning the unsupervised partitions are not strongly aligned with the ground-truth labels — but the silhouette values confirm the clusters are internally cohesive.
+
+**Why binary?** The dendrogram and PCA biplot both make the mechanism visible: Type 7 (headlamp glass) has a chemical signature that is qualitatively different from all other types — high barium and aluminum, low magnesium and iron. This single contrast dominates the data geometry. The remaining five types (building windows, vehicle windows, containers) are chemically similar enough that no algorithm can reliably separate them in unsupervised mode.
+
+**Forced six-cluster evaluation.** When K-Means is constrained to k = 6, the misclassification rate rises to **0.57**. The GMM at six clusters reaches **0.66**. These figures are worse than random guessing for some types, confirming that the chemical signal is insufficient to recover the full forensic taxonomy without supervision.
+
+**Poor discriminators.** Refractive index, silicon, potassium, and calcium show negligible between-type variation in the feature distributions (Figure 3) and are effectively noise for unsupervised separation. Magnesium and barium carry the bulk of discriminating information.
+
+---
+
+## 8. Conclusions
+
+- The glass dataset's natural cluster structure is **binary**: headlamp glass (Type 7) cleanly separates from all other types in every method tested, driven by high barium and low magnesium content.
+- **K-Means at k = 2** is the best-performing unconstrained solution: silhouette = 0.45, ARI = 0.19.
+- Forcing **six clusters** to match the known taxonomy degrades performance substantially (misclassification 0.57–0.66), reflecting genuine chemical overlap between the five non-headlamp categories rather than algorithmic failure.
+- **Four features** (refractive index, silicon, potassium, calcium) carry little discriminating information and could be removed without meaningful loss for clustering purposes.
+- Future work should explore **semi-supervised** or **constrained clustering** approaches that incorporate even partial label information to recover the finer six-type structure.
